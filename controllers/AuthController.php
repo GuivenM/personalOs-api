@@ -5,6 +5,7 @@ namespace Controllers;
 
 use Config\Database;
 use Helpers\JWT;
+use Helpers\Modules;
 use Helpers\Response;
 use Helpers\Templates;
 use Helpers\Throttle;
@@ -23,6 +24,7 @@ class AuthController
             $method === 'POST' && $action === 'refresh'  => $this->refresh(),
             $method === 'GET'  && $action === 'config'   => $this->config(),
             $method === 'POST' && $action === 'timezone' => $this->timezone($body),
+            $method === 'POST' && $action === 'modules'  => $this->modules($body),
             default => Response::error('Action auth inconnue.', 404),
         };
     }
@@ -60,10 +62,7 @@ class AuthController
 
         Response::json([
             'token' => $token,
-            'user'  => [
-                'id'       => $user['id'],
-                'username' => $user['username'],
-            ],
+            'user'  => $this->userPayload($db, (int)$user['id'], $user['username']),
         ]);
     }
 
@@ -101,6 +100,7 @@ class AuthController
         }
         $timezone = isset($b['timezone']) ? trim((string)$b['timezone']) : '';
         if ($timezone !== '' && !UserTimezone::isValid($timezone)) $timezone = ''; // ignore garbage, don't block signup
+        $modules = array_key_exists('modules', $b) ? Modules::sanitize($b['modules']) : null; // null = everything on
         if ($errors) Response::error('Données invalides.', 422, $errors);
 
         $db = Database::get();
@@ -136,6 +136,7 @@ class AuthController
         $db->prepare('INSERT INTO m_w_user_settings (user_id) VALUES (?)')
            ->execute([$userId]);
         if ($timezone !== '') UserTimezone::save($db, $userId, $timezone);
+        if ($modules !== null) Modules::save($db, $userId, $modules);
 
         // A neutral starter week, so the app isn't empty on day one.
         Templates::ensureActive($db, $userId, true);
@@ -145,7 +146,7 @@ class AuthController
         Response::json([
             'message' => 'Compte créé.',
             'token'   => $token,
-            'user'    => ['id' => $userId, 'username' => $username],
+            'user'    => $this->userPayload($db, $userId, $username),
         ], 201);
     }
 
@@ -188,7 +189,7 @@ class AuthController
 
         Response::json([
             'token' => JWT::encode(['sub' => $user['id']]),
-            'user'  => ['id' => $user['id'], 'username' => $user['username']],
+            'user'  => $this->userPayload(Database::get(), (int)$user['id'], $user['username']),
         ]);
     }
 
@@ -210,6 +211,34 @@ class AuthController
             'username'    => $user['username'],
             'created_at'  => $user['created_at'],
             'vision_text' => $settings['vision_text'] ?? null,
+            'modules'     => Modules::load($db, (int)$user['id']),
         ]);
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/modules  { modules: ["books", "journal", ...] }
+    // Which optional modules the app shows for this user.
+    // ------------------------------------------------------------------ //
+    private function modules(array $b): void
+    {
+        $user    = Auth::check();
+        $modules = Modules::sanitize($b['modules'] ?? null);
+        if ($modules === null) Response::error('modules : une liste est attendue.', 422);
+
+        if (!Modules::save(Database::get(), $user['id'], $modules)) {
+            Response::error('Modules non pris en charge (migration manquante).', 501);
+        }
+
+        Response::json(['modules' => $modules]);
+    }
+
+    /** The `user` object returned by login, register, refresh. */
+    private function userPayload(\PDO $db, int $id, string $username): array
+    {
+        return [
+            'id'       => $id,
+            'username' => $username,
+            'modules'  => Modules::load($db, $id), // null = everything
+        ];
     }
 }

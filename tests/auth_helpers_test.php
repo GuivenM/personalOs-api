@@ -2,6 +2,8 @@
 require __DIR__ . '/../helpers/StarterWeek.php';
 require __DIR__ . '/../helpers/UserTimezone.php';
 require __DIR__ . '/../helpers/Throttle.php';
+require __DIR__ . '/../helpers/Modules.php';
+use Helpers\Modules;
 use Helpers\StarterWeek; use Helpers\UserTimezone; use Helpers\Throttle;
 $ok = true;
 function check($n, $c) { global $ok; echo ($c ? 'PASS ' : 'FAIL ') . $n . "\n"; $ok = $ok && $c; }
@@ -23,4 +25,6 @@ for ($i = 0; $i < 3; $i++) Throttle::record($k, 60);
 check('throttle blocks at the limit', Throttle::blocked($k, 3, 60) && !Throttle::blocked($k, 4, 60));
 Throttle::clear($k);
 check('throttle clear resets', !Throttle::blocked($k, 1, 60));
+check('modules: unknown ids dropped, canonical order, deduped', Modules::sanitize(['quit','nope','books','quit']) === ['books','quit']);
+check('modules: non-list rejected, empty list allowed', Modules::sanitize('books') === null && Modules::sanitize([]) === []);
 echo $ok ? "\nALL PASS\n" : "\nSOME FAILED\n";
