@@ -85,6 +85,9 @@ $routes = [
 
     'recap' => fn() => (new Controllers\RecapController)->dispatch($method, $id, $action, $body),
 
+    // Quit tracker — choses qu'on essaie d'arrêter (jours sans rechute, envies, jalons)
+    'addictions' => fn() => (new Controllers\AddictionController)->dispatch($method, $id, $action, $body),
+
     // Consistency — streaks blocs/lecture/spiritualité, séparés + fusionnés
     'consistency' => fn() => (new Controllers\ConsistencyController)->dispatch($method, $id, $action, $body),
 ];
