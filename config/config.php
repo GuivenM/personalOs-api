@@ -22,6 +22,13 @@ return [
         'env'       => getenv('APP_ENV')       ?: 'production',
         'debug'     => getenv('APP_DEBUG')     === 'true',
         'cors_origin' => getenv('CORS_ORIGIN') ?: 'http://localhost:5173',
+        // Who can create an account (REGISTRATION in .env):
+        //   open   → anyone (public app)
+        //   invite → first account is free, then only a logged-in user can create one (default)
+        //   closed → nobody once the first account exists
+        'registration' => getenv('REGISTRATION') ?: 'invite',
+        // Fallback timezone for users who haven't sent theirs yet.
+        'timezone'     => getenv('APP_TIMEZONE') ?: 'Africa/Porto-Novo',
     ],
     'upload' => [
         'path'     => getenv('UPLOAD_PATH') ?: ROOT . '/uploads',

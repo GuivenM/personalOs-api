@@ -706,12 +706,13 @@ class TemplateController
 
     private function getActiveTemplateId(int $userId, \PDO $db): ?int
     {
-        $stmt = $db->prepare(
-            'SELECT id FROM m_w_week_templates WHERE user_id = ? AND active = 1 LIMIT 1'
-        );
-        $stmt->execute([$userId]);
-        $id = $stmt->fetchColumn();
-        return $id ? (int)$id : null;
+        // Accounts created before starter weeks existed have no template:
+        // create an empty one instead of failing every schedule write.
+        try {
+            return \Helpers\Templates::ensureActive($db, $userId, false);
+        } catch (\Throwable) {
+            return null;
+        }
     }
 
     private function ownsBlock(int $userId, int $blockId, \PDO $db): bool

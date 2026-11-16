@@ -41,6 +41,9 @@ class Auth
             Response::error('Utilisateur introuvable.', 401);
         }
 
+        // "Today" is the user's own day: switch PHP + MySQL to their timezone.
+        \Helpers\UserTimezone::apply($db, (int)$user['id']);
+
         return $user;
     }
 

@@ -6,6 +6,9 @@ namespace Controllers;
 use Config\Database;
 use Helpers\JWT;
 use Helpers\Response;
+use Helpers\Templates;
+use Helpers\Throttle;
+use Helpers\UserTimezone;
 use Middleware\Auth;
 
 class AuthController
@@ -18,6 +21,8 @@ class AuthController
             $method === 'POST' && $action === 'logout'   => $this->logout(),
             $method === 'GET'  && $action === 'me'       => $this->me(),
             $method === 'POST' && $action === 'refresh'  => $this->refresh(),
+            $method === 'GET'  && $action === 'config'   => $this->config(),
+            $method === 'POST' && $action === 'timezone' => $this->timezone($body),
             default => Response::error('Action auth inconnue.', 404),
         };
     }
@@ -34,14 +39,22 @@ class AuthController
             Response::error('Username et mot de passe requis.', 422);
         }
 
+        // Brute-force protection: 10 failed attempts / 15 min per IP + username.
+        $throttleKey = 'login:' . Throttle::ip() . ':' . strtolower($username);
+        if (Throttle::blocked($throttleKey, 10, 900)) {
+            Response::error('Trop de tentatives. Réessaie dans quelques minutes.', 429);
+        }
+
         $db   = Database::get();
         $stmt = $db->prepare('SELECT id, username, password_hash FROM m_w_users WHERE username = ? LIMIT 1');
         $stmt->execute([$username]);
         $user = $stmt->fetch(\PDO::FETCH_ASSOC);
 
         if (!$user || !password_verify($password, $user['password_hash'])) {
+            Throttle::record($throttleKey, 900);
             Response::error('Identifiants incorrects.', 401);
         }
+        Throttle::clear($throttleKey);
 
         $token = JWT::encode(['sub' => $user['id']]);
 
@@ -55,28 +68,54 @@ class AuthController
     }
 
     // ------------------------------------------------------------------ //
-    // POST /api/auth/register
-    // App privée : le premier compte est créé librement,
-    // les suivants nécessitent un JWT valide (l'owner invitant).
+    // GET /api/auth/config — public: lets the app know whether to offer
+    // "Create account" (REGISTRATION=open|invite|closed in .env).
+    // ------------------------------------------------------------------ //
+    private function config(): void
+    {
+        Response::json(['registration' => $this->registrationMode()]);
+    }
+
+    private function registrationMode(): string
+    {
+        $mode = strtolower((string)(CFG['app']['registration'] ?? 'invite'));
+        return in_array($mode, ['open', 'invite', 'closed'], true) ? $mode : 'invite';
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/register  { username, password, timezone? }
+    // Depends on REGISTRATION: open = anyone; invite = first account free,
+    // then a valid JWT is required; closed = first account only.
     // ------------------------------------------------------------------ //
     private function register(array $b): void
     {
-        $errors = [];
+        $errors   = [];
         $username = trim($b['username'] ?? '');
         $password = $b['password'] ?? '';
 
-        if (!$username || strlen($username) < 3)       $errors[] = 'Username : 3 caractères minimum.';
-        if (!$password || strlen($password) < 8)       $errors[] = 'Mot de passe : 8 caractères minimum.';
+        if (!preg_match('/^[A-Za-z0-9_.-]{3,32}$/', $username)) {
+            $errors[] = 'Username : 3 à 32 caractères (lettres, chiffres, _ . -).';
+        }
+        if (!$password || strlen($password) < 8 || strlen($password) > 200) {
+            $errors[] = 'Mot de passe : 8 caractères minimum.';
+        }
+        $timezone = isset($b['timezone']) ? trim((string)$b['timezone']) : '';
+        if ($timezone !== '' && !UserTimezone::isValid($timezone)) $timezone = ''; // ignore garbage, don't block signup
         if ($errors) Response::error('Données invalides.', 422, $errors);
 
         $db = Database::get();
 
-        // Vérifier si un compte existe déjà (app mono-user ou multi)
         $count = (int)$db->query('SELECT COUNT(*) FROM m_w_users')->fetchColumn();
-
-        // Si des comptes existent déjà, exiger un JWT valide
         if ($count > 0) {
-            Auth::check(); // coupe la requête si non authentifié
+            $mode = $this->registrationMode();
+            if ($mode === 'closed') Response::error('Les inscriptions sont fermées.', 403);
+            if ($mode === 'invite') Auth::check(); // coupe la requête si non authentifié
+        }
+
+        // Anti-abuse: 5 accounts / hour / IP.
+        $throttleKey = 'register:' . Throttle::ip();
+        if (Throttle::blocked($throttleKey, 5, 3600)) {
+            Response::error('Trop de créations de compte depuis cette adresse. Réessaie plus tard.', 429);
         }
 
         // Username unique
@@ -91,13 +130,15 @@ class AuthController
            ->execute([$username, $hash]);
 
         $userId = (int)$db->lastInsertId();
+        Throttle::record($throttleKey, 3600);
 
         // Initialiser les settings vides
         $db->prepare('INSERT INTO m_w_user_settings (user_id) VALUES (?)')
            ->execute([$userId]);
+        if ($timezone !== '') UserTimezone::save($db, $userId, $timezone);
 
-        // Seeder les 7 blocs par défaut
-        $this->seedBlocks($db, $userId);
+        // A neutral starter week, so the app isn't empty on day one.
+        Templates::ensureActive($db, $userId, true);
 
         $token = JWT::encode(['sub' => $userId]);
 
@@ -106,6 +147,24 @@ class AuthController
             'token'   => $token,
             'user'    => ['id' => $userId, 'username' => $username],
         ], 201);
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/timezone  { timezone } — IANA name, e.g. "Europe/Paris".
+    // The app sends the device's timezone so "today" matches the user's day.
+    // ------------------------------------------------------------------ //
+    private function timezone(array $b): void
+    {
+        $user = Auth::check();
+        $tz   = trim((string)($b['timezone'] ?? ''));
+        if (!UserTimezone::isValid($tz)) Response::error('timezone : nom IANA invalide.', 422);
+
+        $db = Database::get();
+        if (!UserTimezone::save($db, $user['id'], $tz)) {
+            Response::error('Fuseau horaire non pris en charge (migration manquante).', 501);
+        }
+
+        Response::json(['timezone' => $tz]);
     }
 
     // ------------------------------------------------------------------ //
@@ -152,30 +211,5 @@ class AuthController
             'created_at'  => $user['created_at'],
             'vision_text' => $settings['vision_text'] ?? null,
         ]);
-    }
-
-    // ------------------------------------------------------------------ //
-    // Seed : 7 blocs quotidiens par défaut
-    // ------------------------------------------------------------------ //
-    private function seedBlocks(\PDO $db, int $userId): void
-    {
-        $blocks = [
-            ['Réveil & Spiritualité',  'Liturgie, méditation, ancrage',      '06:00:00', '07:00:00', 1],
-            ['Apprentissage',          'Code, IA, réseau',                    '07:00:00', '09:00:00', 2],
-            ['Projet principal',       'Travail profond',                     '09:00:00', '12:00:00', 3],
-            ['Pause & Lecture',        'Déjeuner + lecture 30 min',           '12:00:00', '13:30:00', 4],
-            ['Projet secondaire',      'Web novel, musique, autre',           '13:30:00', '16:30:00', 5],
-            ['Réseau & Admin',         'Contacts, finances, revue',           '16:30:00', '18:00:00', 6],
-            ['Soirée & Recharge',      'Sport, famille, lecture libre',       '18:00:00', '22:00:00', 7],
-        ];
-
-        $stmt = $db->prepare(
-            'INSERT INTO m_w_daily_blocks (user_id, name, description, time_start, time_end, order_index)
-             VALUES (?, ?, ?, ?, ?, ?)'
-        );
-
-        foreach ($blocks as $b) {
-            $stmt->execute([$userId, ...$b]);
-        }
     }
 }

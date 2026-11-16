@@ -265,7 +265,7 @@ class RecapController
         if (!empty($d['music'])) {
             $totalMin = array_sum(array_column($d['music'], 'total_min'));
             $parts    = array_map(fn($m) => "{$m['session_type']} ({$m['total_min']}min)", $d['music']);
-            $lines[]  = "**Musique Zixe :** {$totalMin}min au total — " . implode(' | ', $parts);
+            $lines[]  = "**Musique :** {$totalMin}min au total — " . implode(' | ', $parts);
         }
 
         // Projets
@@ -310,15 +310,17 @@ class RecapController
 
         $dataBlock = implode("\n", $lines);
 
+        $language = getenv('RECAP_LANGUAGE') ?: 'français';
+
         return <<<PROMPT
-Tu es l'assistant personnel de Zixe, il s'est fixé des objectif pour construire une bonne carrière professionnelle tout en se forgeant vers un avenir politique grâce à une discipline rigoureuse.
+Tu es l'assistant personnel de l'utilisateur, qui s'est fixé des objectifs de développement personnel et professionnel grâce à une discipline régulière.
 
 Voici ses données pour le mois de {$monthLabel} :
 
 {$dataBlock}
 {$prevBlock}
 
-Génère un résumé mensuel personnel, chaleureux et motivant — style bilan de fin de mois entre un mentor et lui.
+Génère un résumé mensuel personnel, chaleureux et motivant — style bilan de fin de mois entre un mentor et la personne qu'il accompagne.
 Ton style : direct, honnête, pas condescendant. Commence par une introduction très brève. Souligne ce qui a bien marché. Identifie ce qui stagne sans juger.
 Termine par une phrase d'élan pour le mois suivant.
 
@@ -326,7 +328,7 @@ Si des données du mois précédent sont disponibles, fais une comparaison court
 
 Les pourcentages de complétion des blocs quotidiens sont importants, ainsi que le streak max, car c'est la base de sa discipline. Les livres terminés sont aussi un gros point de fierté, surtout s'il y en a plusieurs. L'apprentissage et la musique sont des indicateurs clés de son développement personnel, donc souligne-les aussi.
 
-Format : texte fluide en français, pas de bullet points, 3 paragraphes denses.
+Format : texte fluide en {$language}, pas de bullet points, 3 paragraphes denses.
 PROMPT;
     }
 

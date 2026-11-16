@@ -60,7 +60,7 @@ set_exception_handler(function (\Throwable $e): void {
 });
 
 // Timezone
-date_default_timezone_set('Africa/Porto-Novo');
+date_default_timezone_set(CFG['app']['timezone']);
 
 // Headers CORS universels (avant tout routage)
 $origin = CFG['app']['cors_origin'];
