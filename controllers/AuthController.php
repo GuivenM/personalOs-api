@@ -100,6 +100,9 @@ class AuthController
         }
         $timezone = isset($b['timezone']) ? trim((string)$b['timezone']) : '';
         if ($timezone !== '' && !UserTimezone::isValid($timezone)) $timezone = ''; // ignore garbage, don't block signup
+        // Language of the starter week: explicit, else the app's Accept-Language.
+        $language = strtolower((string)($b['language'] ?? substr($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '', 0, 2)));
+        if (!in_array($language, ['en', 'fr'], true)) $language = 'en';
         $modules = array_key_exists('modules', $b) ? Modules::sanitize($b['modules']) : null; // null = everything on
         if ($errors) Response::error('Données invalides.', 422, $errors);
 
@@ -139,7 +142,7 @@ class AuthController
         if ($modules !== null) Modules::save($db, $userId, $modules);
 
         // A neutral starter week, so the app isn't empty on day one.
-        Templates::ensureActive($db, $userId, true);
+        Templates::ensureActive($db, $userId, true, $language);
 
         $token = JWT::encode(['sub' => $userId]);
 

@@ -9,9 +9,9 @@ final class Templates
     /**
      * Returns the id of the user's active template, creating one when there
      * is none. With $withStarter the new template is filled with
-     * [StarterWeek]; otherwise it is created empty.
+     * [StarterWeek] in $lang ('en' or 'fr'); otherwise it is created empty.
      */
-    public static function ensureActive(\PDO $db, int $userId, bool $withStarter = false): int
+    public static function ensureActive(\PDO $db, int $userId, bool $withStarter = false, string $lang = 'en'): int
     {
         $stmt = $db->prepare('SELECT id FROM m_w_week_templates WHERE user_id = ? AND active = 1 LIMIT 1');
         $stmt->execute([$userId]);
@@ -37,7 +37,7 @@ final class Templates
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
             );
             $order = [];
-            foreach (StarterWeek::blocks() as [$day, $name, $desc, $start, $end]) {
+            foreach (StarterWeek::blocks($lang) as [$day, $name, $desc, $start, $end]) {
                 $order[$day] = ($order[$day] ?? 0) + 1;
                 $insert->execute([$templateId, $userId, $day, $name, $desc, $start, $end, $order[$day]]);
             }

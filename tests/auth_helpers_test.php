@@ -17,6 +17,10 @@ $overlap = false;
 foreach ($days as $d) { $day = array_values(array_filter($blocks, fn($b) => $b[0] === $d)); usort($day, fn($a,$b) => strcmp($a[3],$b[3])); for ($i=1;$i<count($day);$i++) if ($day[$i][3] < $day[$i-1][4]) $overlap = true; }
 check('no overlapping blocks within a day', !$overlap);
 
+$fr = StarterWeek::blocks('fr'); $en = StarterWeek::blocks('en');
+$allFr = true; foreach ($fr as $i => $b) { if ($b[1] === $en[$i][1] || $b[2] === $en[$i][2]) $allFr = false; }
+check('starter week fully translated in French (names + descriptions)', $allFr && count($fr) === count($en));
+check('starter week: same days and times in both languages', array_map(fn($b) => [$b[0], $b[3], $b[4]], $fr) === array_map(fn($b) => [$b[0], $b[3], $b[4]], $en));
 check('valid IANA timezone accepted', UserTimezone::isValid('Europe/Paris') && UserTimezone::isValid('Africa/Porto-Novo') && UserTimezone::isValid('America/New_York'));
 check('garbage / injection rejected', !UserTimezone::isValid('Mars/Base') && !UserTimezone::isValid("UTC'; DROP TABLE x;--") && !UserTimezone::isValid(''));
 

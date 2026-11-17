@@ -310,7 +310,10 @@ class RecapController
 
         $dataBlock = implode("\n", $lines);
 
-        $language = getenv('RECAP_LANGUAGE') ?: 'français';
+        // The app sends its language; RECAP_LANGUAGE is the server-wide default.
+        $requested = $_GET['language'] ?? '';
+        $language  = $requested === 'en' ? 'English'
+            : ($requested === 'fr' ? 'français' : (getenv('RECAP_LANGUAGE') ?: 'français'));
 
         return <<<PROMPT
 Tu es l'assistant personnel de l'utilisateur, qui s'est fixé des objectifs de développement personnel et professionnel grâce à une discipline régulière.
