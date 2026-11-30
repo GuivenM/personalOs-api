@@ -5,6 +5,7 @@ namespace Controllers;
 
 use Config\Database;
 use Helpers\Response;
+use Helpers\Stats;
 use Helpers\Streak;
 use Middleware\Auth;
 
@@ -39,6 +40,7 @@ class TemplateController
             // ── /api/schedule ─────────────────────────────────────────────
             $resource === 'schedule' && $method === 'GET' && $action === 'week'    => $this->week($user),
             $resource === 'schedule' && $method === 'GET' && $action === 'history' => $this->history($user),
+            $resource === 'schedule' && $method === 'GET' && $action === 'stats'   => $this->stats($user),
             $resource === 'schedule' && $method === 'GET' && !$id                  => $this->today($user),
             $resource === 'schedule' && $method === 'PUT' && $id                   => $this->updateBlock($user, $id, $body),
             $resource === 'schedule' && $method === 'POST' && $action === 'reorder'=> $this->reorder($user, $body),
@@ -170,6 +172,73 @@ class TemplateController
                 'frozen_dates'   => $info['frozen_dates'],
             ],
             'days'   => $days,
+        ]);
+    }
+
+    // ── GET /api/schedule/stats?weeks=17 — calendar heatmap + summary ─────────
+
+    private function stats(array $user): void
+    {
+        $db    = Database::get();
+        $weeks = max(4, min(53, (int)($_GET['weeks'] ?? 17)));
+
+        $today = new \DateTimeImmutable('today');
+        $from  = $today->modify('monday this week')->modify('-' . ($weeks - 1) . ' weeks');
+
+        $base = 'FROM m_w_template_logs l
+                 JOIN m_w_template_blocks b ON b.id = l.template_block_id
+                 JOIN m_w_week_templates t  ON t.id = b.template_id
+                 WHERE t.user_id = ?';
+
+        // Per-day totals in the window.
+        $stmt = $db->prepare(
+            "SELECT l.log_date, COUNT(*) AS total, SUM(l.status = 'done') AS done $base AND l.log_date >= ? GROUP BY l.log_date"
+        );
+        $stmt->execute([$user['id'], $from->format('Y-m-d')]);
+        $logs = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $logs[$r['log_date']] = ['total' => (int)$r['total'], 'done' => (int)$r['done']];
+        }
+
+        // First day ever logged, and every day with at least one block done.
+        $stmt = $db->prepare("SELECT MIN(l.log_date) $base");
+        $stmt->execute([$user['id']]);
+        $first = $stmt->fetchColumn() ?: null;
+
+        $stmt = $db->prepare("SELECT DISTINCT l.log_date $base AND l.status = 'done' ORDER BY l.log_date ASC LIMIT 5000");
+        $stmt->execute([$user['id']]);
+        $doneDates = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+
+        $stmt = $db->prepare("SELECT COUNT(*) $base AND l.status = 'done'");
+        $stmt->execute([$user['id']]);
+        $doneBlocks = (int)$stmt->fetchColumn();
+
+        // Blocks planned per weekday, from the active template.
+        $stmt = $db->prepare(
+            'SELECT b.day_of_week, COUNT(*) FROM m_w_template_blocks b
+             JOIN m_w_week_templates t ON t.id = b.template_id
+             WHERE t.user_id = ? AND t.active = 1 GROUP BY b.day_of_week'
+        );
+        $stmt->execute([$user['id']]);
+        $expected = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_NUM) as [$dow, $n]) $expected[(int)$dow] = (int)$n;
+
+        $days = Stats::days($logs, $expected, $first, $from, $today);
+        $info = $this->streakInfo($user['id'], $db);
+
+        Response::json([
+            'from'    => $from->format('Y-m-d'),
+            'to'      => $today->format('Y-m-d'),
+            'days'    => $days,
+            'summary' => [
+                'streak'       => $info['streak'],
+                'best_streak'  => max($info['streak'], Stats::longestRun($doneDates)),
+                'done_blocks'  => $doneBlocks,
+                'perfect_days' => Stats::perfectDays($days),
+                'rate_7'       => Stats::rate($days, 7, $today),
+                'rate_30'      => Stats::rate($days, 30, $today),
+                'by_weekday'   => Stats::byWeekday($days, $today),
+            ],
         ]);
     }
 

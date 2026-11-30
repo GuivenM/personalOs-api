@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Controllers;
 
 use Config\Database;
+use Helpers\BookPhases;
 use Helpers\Response;
 use Middleware\Auth;
 
@@ -29,6 +30,10 @@ class BookController
             // ── /api/quotes/{id} ──────────────────────────────────────────
             $resource === 'quotes' && $method === 'DELETE' && $id => $this->quoteDelete($user, $id),
 
+            // ── /api/books/phases — the user's own groups ─────────────────
+            $method === 'GET'    && !$id && $action === 'phases'  => $this->phasesShow($user),
+            $method === 'PUT'    && !$id && $action === 'phases'  => $this->phasesSave($user, $body),
+
             // ── /api/books ────────────────────────────────────────────────
             $method === 'GET'    && !$id                          => $this->index($user),
             $method === 'POST'   && !$id                          => $this->create($user, $body),
@@ -45,6 +50,26 @@ class BookController
     }
 
     // ── Livres ─────────────────────────────────────────────────────────────────
+
+    // ── GET /api/books/phases ──────────────────────────────────────────────
+    private function phasesShow(array $user): void
+    {
+        Response::json(BookPhases::load(Database::get(), $user['id']));
+    }
+
+    // ── PUT /api/books/phases  { label, phases: [{key?, name}] } ───────────
+    private function phasesSave(array $user, array $body): void
+    {
+        $db      = Database::get();
+        $current = BookPhases::load($db, $user['id']);
+        $clean   = BookPhases::sanitize($body, $current['next']);
+        if (is_string($clean)) Response::error($clean, 422);
+
+        if (!BookPhases::save($db, $user['id'], $clean)) {
+            Response::error('Groupes de livres non pris en charge (migration manquante).', 501);
+        }
+        Response::json($clean);
+    }
 
     private function index(array $user): void
     {
