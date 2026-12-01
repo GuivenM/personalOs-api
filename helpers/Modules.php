@@ -16,9 +16,10 @@ namespace Helpers;
 final class Modules
 {
     /** Keep in sync with `AppModule` in the Flutter app. */
-    public const ALL = ['books', 'journal', 'vision', 'learning', 'music', 'health', 'quit', 'spiritual', 'recap'];
+    public const ALL = ['books', 'journal', 'vision', 'learning', 'music', 'health', 'quit', 'spiritual'];
 
     /**
+     * (The monthly recap is not a module: it is always there.)
      * Keeps only known module ids (deduplicated, canonical order).
      * Returns null when the input isn't a list at all.
      */

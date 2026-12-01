@@ -5,11 +5,20 @@ declare(strict_types=1);
 namespace Controllers;
 
 use Config\Database;
+use Helpers\RecapCache;
+use Helpers\RecapStats;
 use Helpers\Response;
+use Helpers\Stats;
 use Middleware\Auth;
 
 /**
- * GET /api/recap?month=YYYY-MM   → résumé mensuel généré par Claude
+ * Monthly recap, shown in the app as swipeable cards.
+ *
+ * GET /api/recap/months                       → months that have data (last 12)
+ * GET /api/recap?month=YYYY-MM&language=en|fr → numbers for the cards + a short AI note
+ *
+ * A finished month is generated once (stats + AI note) and cached in
+ * m_w_recaps; the current month is a free preview without the AI note.
  */
 class RecapController
 {
@@ -18,33 +27,204 @@ class RecapController
         $user = Auth::check();
 
         match (true) {
-            $method === 'GET' => $this->recap($user),
-            default           => Response::error('Route recap inconnue.', 404),
+            $method === 'GET' && $action === 'months' => $this->months($user),
+            $method === 'GET'                         => $this->recap($user),
+            default                                   => Response::error('Route recap inconnue.', 404),
         };
     }
+
+    // ── GET /api/recap/months ──────────────────────────────────────────────────
+
+    private function months(array $user): void
+    {
+        $stmt = Database::get()->prepare(
+            'SELECT DATE_FORMAT(l.log_date, "%Y-%m") AS m, COUNT(*) AS done
+             FROM m_w_template_logs l
+             JOIN m_w_template_blocks b ON b.id = l.template_block_id
+             JOIN m_w_week_templates t  ON t.id = b.template_id
+             WHERE t.user_id = ? AND l.status = "done"
+             GROUP BY m ORDER BY m DESC LIMIT 12'
+        );
+        $stmt->execute([$user['id']]);
+
+        $current = date('Y-m');
+        $months  = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $months[] = ['month' => $row['m'], 'done_blocks' => (int)$row['done'], 'completed' => $row['m'] < $current];
+        }
+        Response::json(['months' => $months]);
+    }
+
+    // ── GET /api/recap ─────────────────────────────────────────────────────────
 
     private function recap(array $user): void
     {
         $month = $_GET['month'] ?? date('Y-m');
-
-        if (!preg_match('/^\d{4}-\d{2}$/', $month)) {
+        if (!preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month)) {
             Response::error('Format mois invalide (YYYY-MM).', 422);
         }
 
-        // Mois précédent
-        $dt       = new \DateTime($month . '-01');
-        $dt->modify('-1 month');
-        $prevMonth = $dt->format('Y-m');
+        // The app sends its language; RECAP_LANGUAGE is the server-wide default.
+        $requested = $_GET['language'] ?? '';
+        $lang      = $requested === 'en' ? 'en'
+            : ($requested === 'fr' ? 'fr' : (strtolower((string)getenv('RECAP_LANGUAGE')) === 'english' ? 'en' : 'fr'));
 
-        $data = $this->collectData($user['id'], $month);
-        $prevData = $this->collectData($user['id'], $prevMonth);
-        $text = $this->callClaude($data, $prevData, $month);
+        $db       = Database::get();
+        $complete = $month < date('Y-m');
 
-        Response::json([
-            'month'  => $month,
-            'recap'  => $text,
-            'data'   => $data, // pour debug/affichage des chiffres
-        ]);
+        if ($complete) {
+            $cached = RecapCache::get($db, $user['id'], $month, $lang);
+            if ($cached !== null) Response::json($cached);
+        }
+
+        $data  = $this->collectData($user['id'], $month);
+        $story = $this->storyStats($user['id'], $month, $complete, $data);
+
+        // The AI note is the only costly part: finished months only, once.
+        $ai = null;
+        if ($complete && $story['has_data']) {
+            $prevMonth = (new \DateTime($month . '-01'))->modify('-1 month')->format('Y-m');
+            try {
+                $text = trim($this->callClaude($data, $this->collectData($user['id'], $prevMonth), $month, $lang));
+                $ai   = $text !== '' ? $text : null;
+            } catch (\Throwable) {
+                $ai = null; // the cards work without it; retried at the next opening
+            }
+        }
+
+        $payload = $story + ['ai' => $ai, 'recap' => $ai ?? '', 'data' => $data];
+        if ($complete && $ai !== null) RecapCache::put($db, $user['id'], $month, $lang, $payload);
+
+        Response::json($payload);
+    }
+
+    // ── Chiffres des cartes ────────────────────────────────────────────────────
+
+    /** @return array<string,mixed> */
+    private function storyStats(int $userId, string $month, bool $complete, array $data): array
+    {
+        $db         = Database::get();
+        $today      = new \DateTimeImmutable('today');
+        $monthStart = new \DateTimeImmutable($month . '-01');
+        $monthEnd   = $monthStart->modify('last day of this month');
+        $end        = $monthEnd < $today ? $monthEnd : $today;
+
+        $cur       = $this->monthBlocks($userId, $monthStart, $end);
+        $prevStart = $monthStart->modify('-1 month');
+        $prev      = $this->monthBlocks($userId, $prevStart, $prevStart->modify('last day of this month'));
+        $weekdays  = RecapStats::bestWorst($cur['by_weekday']);
+
+        $from = $monthStart->format('Y-m-d');
+        $to   = $end->format('Y-m-d');
+
+        // Quit tracker: only if the user has one. Never any name.
+        $quit = null;
+        try {
+            $stmt = $db->prepare('SELECT COUNT(*) FROM m_w_addictions WHERE user_id = ? AND active = 1');
+            $stmt->execute([$userId]);
+            if ((int)$stmt->fetchColumn() > 0) {
+                $stmt = $db->prepare(
+                    'SELECT COALESCE(SUM(type = "craving" AND resisted = 1), 0), COALESCE(SUM(type = "relapse"), 0)
+                     FROM m_w_addiction_logs WHERE user_id = ? AND occurred_at BETWEEN ? AND ?'
+                );
+                $stmt->execute([$userId, $from . ' 00:00:00', $to . ' 23:59:59']);
+                [$held, $slips] = $stmt->fetch(\PDO::FETCH_NUM);
+
+                $stmt = $db->prepare(
+                    'SELECT COALESCE(MAX(GREATEST(0, DATEDIFF(?, quit_at))), 0)
+                     FROM m_w_addictions WHERE user_id = ? AND active = 1 AND quit_at <= ?'
+                );
+                $stmt->execute([$to, $userId, $to . ' 23:59:59']);
+                $quit = [
+                    'cravings_held'      => (int)$held,
+                    'slips'              => (int)$slips,
+                    'longest_clean_days' => (int)$stmt->fetchColumn(),
+                ];
+            }
+        } catch (\Throwable) {
+            $quit = null;
+        }
+
+        $journal = 0;
+        try {
+            $stmt = $db->prepare('SELECT COUNT(*) FROM m_w_journal_entries WHERE user_id = ? AND entry_date BETWEEN ? AND ?');
+            $stmt->execute([$userId, $from, $to]);
+            $journal = (int)$stmt->fetchColumn();
+        } catch (\Throwable) {
+        }
+
+        $health = $data['health'] ?? null;
+        $sum    = fn(array $rows, string $key) => array_sum(array_map(fn($r) => (int)($r[$key] ?? 0), $rows));
+
+        return [
+            'month'   => $month,
+            'partial' => !$complete,
+            'has_data' => $cur['done'] > 0,
+            'blocks'  => [
+                'done'         => $cur['done'],
+                'total'        => $cur['total'],
+                'rate'         => $cur['rate'],
+                'perfect_days' => $cur['perfect'],
+                'prev_done'    => $prev['done'],
+                'prev_rate'    => $prev['rate'],
+            ],
+            'best_streak' => (int)($data['maxStreak'] ?? 0),
+            'weekdays'    => $weekdays,
+            'books'       => [
+                'finished' => array_map(fn($b) => ['title' => $b['title'], 'author' => $b['author']], $data['booksFinished'] ?? []),
+                'reading'  => array_map(fn($b) => ['title' => $b['title'], 'author' => $b['author']], $data['booksReading'] ?? []),
+            ],
+            'quit'    => $quit,
+            'journal' => ['entries' => $journal],
+            'health'  => $health ? [
+                'days_logged' => (int)($health['days_logged'] ?? 0),
+                'sleep'       => (int)($health['sleep_ok'] ?? 0),
+                'exercise'    => (int)($health['exercise_ok'] ?? 0),
+                'food'        => (int)($health['food_ok'] ?? 0),
+            ] : null,
+            'learning_minutes' => $sum($data['learning'] ?? [], 'total_min'),
+            'music_minutes'    => $sum($data['music'] ?? [], 'total_min'),
+            'spiritual_days'   => $sum($data['spiritual'] ?? [], 'days_done'),
+        ];
+    }
+
+    /**
+     * Blocks done / planned over [from, end], days without a log counted as
+     * missed (see Helpers\Stats).
+     *
+     * @return array{done:int,total:int,rate:?float,perfect:int,by_weekday:array<int,?float>}
+     */
+    private function monthBlocks(int $userId, \DateTimeImmutable $from, \DateTimeImmutable $end): array
+    {
+        $db   = Database::get();
+        $base = 'FROM m_w_template_logs l
+                 JOIN m_w_template_blocks b ON b.id = l.template_block_id
+                 JOIN m_w_week_templates t  ON t.id = b.template_id
+                 WHERE t.user_id = ?';
+
+        $stmt = $db->prepare("SELECT l.log_date, COUNT(*) AS total, SUM(l.status = 'done') AS done $base AND l.log_date BETWEEN ? AND ? GROUP BY l.log_date");
+        $stmt->execute([$userId, $from->format('Y-m-d'), $end->format('Y-m-d')]);
+        $logs = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $logs[$r['log_date']] = ['total' => (int)$r['total'], 'done' => (int)$r['done']];
+        }
+
+        $stmt = $db->prepare("SELECT MIN(l.log_date) $base");
+        $stmt->execute([$userId]);
+        $first = $stmt->fetchColumn() ?: null;
+
+        $stmt = $db->prepare(
+            'SELECT b.day_of_week, COUNT(*) FROM m_w_template_blocks b
+             JOIN m_w_week_templates t ON t.id = b.template_id
+             WHERE t.user_id = ? AND t.active = 1 GROUP BY b.day_of_week'
+        );
+        $stmt->execute([$userId]);
+        $expected = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_NUM) as [$dow, $n]) $expected[(int)$dow] = (int)$n;
+
+        $days = $end < $from ? [] : Stats::days($logs, $expected, $first, $from, $end);
+
+        return RecapStats::totals($days) + ['by_weekday' => Stats::byWeekday($days, $end->modify('+1 day'))];
     }
 
     // ── Collecte des données du mois ───────────────────────────────────────────
@@ -177,27 +357,28 @@ class RecapController
 
     // ── Appel API Anthropic ────────────────────────────────────────────────────
 
-    private function callClaude(array $data, array $prevData, string $month): string
+    private function callClaude(array $data, array $prevData, string $month, string $lang): string
     {
         $key = CFG['gemini']['key'] ?? '';
-        if (!$key) Response::error('Clé API Gemini non configurée.', 500);
+        if (!$key) throw new \RuntimeException('Clé API Gemini non configurée.');
 
-        $prompt  = $this->buildPrompt($data, $prevData, $month);
+        $prompt  = $this->buildPrompt($data, $prevData, $month, $lang);
         $url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent?key=' . $key;
         $payload = json_encode([
             'contents' => [
                 ['parts' => [['text' => $prompt]]],
             ],
             'generationConfig' => [
-                'maxOutputTokens' => 2048,
+                'maxOutputTokens' => 400,
                 'temperature'     => 0.7,
             ],
         ]);
 
         $ch = curl_init($url);
         curl_setopt_array($ch, [
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => 0,
+            // TLS is verified. Only if the host has no CA bundle: GEMINI_INSECURE=true in .env.
+            CURLOPT_SSL_VERIFYPEER => getenv('GEMINI_INSECURE') !== 'true',
+            CURLOPT_SSL_VERIFYHOST => getenv('GEMINI_INSECURE') === 'true' ? 0 : 2,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_POST           => true,
             CURLOPT_POSTFIELDS     => $payload,
@@ -210,16 +391,16 @@ class RecapController
         curl_close($ch);
 
         if (!$response || $httpCode !== 200) {
-            Response::error('Erreur API Gemini : HTTP ' . $httpCode . ' — ' . $response, 502);
+            throw new \RuntimeException('Erreur API Gemini : HTTP ' . $httpCode);
         }
 
         $decoded = json_decode($response, true);
-        return $decoded['candidates'][0]['content']['parts'][0]['text'] ?? 'Résumé indisponible.';
+        return (string)($decoded['candidates'][0]['content']['parts'][0]['text'] ?? '');
     }
 
     // ── Construction du prompt ─────────────────────────────────────────────────
 
-    private function buildPrompt(array $d, array $prev, string $month): string
+    private function buildPrompt(array $d, array $prev, string $month, string $lang): string
     {
         $monthLabel = $month;
         try {
@@ -310,10 +491,7 @@ class RecapController
 
         $dataBlock = implode("\n", $lines);
 
-        // The app sends its language; RECAP_LANGUAGE is the server-wide default.
-        $requested = $_GET['language'] ?? '';
-        $language  = $requested === 'en' ? 'English'
-            : ($requested === 'fr' ? 'français' : (getenv('RECAP_LANGUAGE') ?: 'français'));
+        $language = $lang === 'en' ? 'English' : 'français';
 
         return <<<PROMPT
 Tu es l'assistant personnel de l'utilisateur, qui s'est fixé des objectifs de développement personnel et professionnel grâce à une discipline régulière.
@@ -323,15 +501,9 @@ Voici ses données pour le mois de {$monthLabel} :
 {$dataBlock}
 {$prevBlock}
 
-Génère un résumé mensuel personnel, chaleureux et motivant — style bilan de fin de mois entre un mentor et la personne qu'il accompagne.
-Ton style : direct, honnête, pas condescendant. Commence par une introduction très brève. Souligne ce qui a bien marché. Identifie ce qui stagne sans juger.
-Termine par une phrase d'élan pour le mois suivant.
-
-Si des données du mois précédent sont disponibles, fais une comparaison courte et honnête — ce qui a progressé, ce qui a reculé, sans dramatiser.
-
-Les pourcentages de complétion des blocs quotidiens sont importants, ainsi que le streak max, car c'est la base de sa discipline. Les livres terminés sont aussi un gros point de fierté, surtout s'il y en a plusieurs. L'apprentissage et la musique sont des indicateurs clés de son développement personnel, donc souligne-les aussi.
-
-Format : texte fluide en {$language}, pas de bullet points, 3 paragraphes denses.
+Écris la conclusion d'un récap mensuel qui s'affichera en dernière carte, dans l'application.
+Ton : chaleureux, direct, honnête, jamais condescendant. 2 à 3 phrases, 60 mots maximum, rédigées en {$language}, sans liste, sans titre, sans emoji.
+Appuie-toi sur un point fort concret tiré des chiffres (blocs complétés, série, livres, jours sans rechute...). Si le mois précédent est disponible, compare-le en une demi-phrase, sans dramatiser. Termine par une phrase d'élan pour le mois suivant.
 PROMPT;
     }
 
