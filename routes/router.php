@@ -83,6 +83,9 @@ $routes = [
     // Réseau / contacts
     'network'   => fn() => (new Controllers\NetworkController)->dispatch($method, $id, $action, $body),
 
+    // Citations aimées (cœur du dashboard)
+    'liked-quotes' => fn() => (new Controllers\LikedQuoteController)->dispatch($method, $id, $action, $body),
+
     'recap' => fn() => (new Controllers\RecapController)->dispatch($method, $id, $action, $body),
 
     // Quit tracker — choses qu'on essaie d'arrêter (jours sans rechute, envies, jalons)

@@ -82,7 +82,7 @@ class AuthController
     }
 
     // ------------------------------------------------------------------ //
-    // POST /api/auth/register  { username, password, timezone? }
+    // POST /api/auth/register  { email, username, password, timezone? }
     // Depends on REGISTRATION: open = anyone; invite = first account free,
     // then a valid JWT is required; closed = first account only.
     // ------------------------------------------------------------------ //
@@ -97,6 +97,10 @@ class AuthController
         }
         if (!$password || strlen($password) < 8 || strlen($password) > 200) {
             $errors[] = 'Mot de passe : 8 caractères minimum.';
+        }
+        $email = strtolower(trim((string)($b['email'] ?? '')));
+        if ($email === '' || strlen($email) > 190 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $errors[] = 'Email : adresse invalide.';
         }
         $timezone = isset($b['timezone']) ? trim((string)$b['timezone']) : '';
         if ($timezone !== '' && !UserTimezone::isValid($timezone)) $timezone = ''; // ignore garbage, don't block signup
@@ -128,9 +132,23 @@ class AuthController
             Response::error('Ce username est déjà utilisé.', 409);
         }
 
+        // Email unique (colonne ajoutée par database/migrations/2026_12_user_email.sql)
+        try {
+            $stmt = $db->prepare('SELECT id FROM m_w_users WHERE email = ? LIMIT 1');
+            $stmt->execute([$email]);
+        } catch (\PDOException $e) {
+            if ((int)($e->errorInfo[1] ?? 0) === 1054) { // unknown column
+                Response::error('Email non pris en charge (migration manquante).', 501);
+            }
+            throw $e;
+        }
+        if ($stmt->fetch()) {
+            Response::error('Cet email est déjà utilisé.', 409);
+        }
+
         $hash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 12]);
-        $db->prepare('INSERT INTO m_w_users (username, password_hash) VALUES (?, ?)')
-           ->execute([$username, $hash]);
+        $db->prepare('INSERT INTO m_w_users (username, email, password_hash) VALUES (?, ?, ?)')
+           ->execute([$username, $email, $hash]);
 
         $userId = (int)$db->lastInsertId();
         Throttle::record($throttleKey, 3600);

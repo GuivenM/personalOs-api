@@ -5,6 +5,7 @@ namespace Controllers;
 
 use Config\Database;
 use Helpers\HourlyQuote;
+use Helpers\QuoteLikes;
 use Helpers\Response;
 use Helpers\Streak;
 use Middleware\Auth;
@@ -143,6 +144,10 @@ class DashboardController
         // Une seule citation par heure (perso les heures impaires, en ligne les paires),
         // identique à chaque ouverture de l'app pendant cette heure.
         $quote = HourlyQuote::get($db, $uid, $today, $nowH);
+        if ($quote) {
+            $quote['key']   = QuoteLikes::key($quote['text']);
+            $quote['liked'] = QuoteLikes::isLiked($db, $uid, $quote['key']);
+        }
 
         // ── 9. Greeting ───────────────────────────────────────────────────
         $greeting = match (true) {
