@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Controllers;
 
 use Config\Database;
+use Helpers\HourlyQuote;
 use Helpers\Response;
 use Helpers\Streak;
 use Middleware\Auth;
@@ -138,44 +139,10 @@ class DashboardController
         ];
         $health = array_map(fn($v) => (bool)$v, $health);
 
-        // ── 8. Citation aléatoire ─────────────────────────────────────────
-        $usePersonal = $nowH % 2;
-       $quote = null;
-        // Alterner entre citation perso et externe selon l'heure (pour varier les plaisirs)
-        if ($usePersonal) {
-            $stmt = $db->prepare(
-                'SELECT q.content AS text, b.title AS source
-         FROM m_w_book_quotes q
-         JOIN m_w_books b ON b.id = q.book_id
-         WHERE q.user_id = ?
-         ORDER BY RAND() LIMIT 1'
-            );
-            $stmt->execute([$uid]);
-            $quote = $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
-        }
- 
-        if (!$quote) {
-            try {
-                $raw = @file_get_contents('https://zenquotes.io/api/random');
-                if ($raw) {
-                    $data = json_decode($raw, true);
-                    if (!empty($data[0]['q'])) {
-                        $quote = ['text' => $data[0]['q'], 'source' => $data[0]['a']];
-                    }
-                }
-            } catch (\Exception $e) {
-                // En cas d'erreur (ex: timeout), on garde la citation perso
-                $stmt = $db->prepare(
-                    'SELECT q.content AS text, b.title AS source
-                     FROM m_w_book_quotes q
-                     JOIN m_w_books b ON b.id = q.book_id
-                     WHERE q.user_id = ?
-                     ORDER BY RAND() LIMIT 1'
-                );
-                $stmt->execute([$uid]);
-                $quote = $stmt->fetch(\PDO::FETCH_ASSOC) ?: null;
-            }
-        }
+        // ── 8. Citation de l'heure ────────────────────────────────────────
+        // Une seule citation par heure (perso les heures impaires, en ligne les paires),
+        // identique à chaque ouverture de l'app pendant cette heure.
+        $quote = HourlyQuote::get($db, $uid, $today, $nowH);
 
         // ── 9. Greeting ───────────────────────────────────────────────────
         $greeting = match (true) {
