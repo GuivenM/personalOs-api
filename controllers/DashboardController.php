@@ -66,7 +66,7 @@ class DashboardController
                  LEFT JOIN m_w_template_logs l
                         ON l.template_block_id = b.id AND l.log_date = ?
                  WHERE b.template_id = ? AND b.day_of_week = ?
-                 ORDER BY b.order_index ASC'
+                 ORDER BY b.time_start ASC, b.order_index ASC, b.id ASC'
             );
             $stmt->execute([$today, $templateId, $dayOfWeek]);
             $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);

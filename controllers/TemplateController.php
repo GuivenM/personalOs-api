@@ -83,7 +83,7 @@ class TemplateController
              LEFT JOIN m_w_template_logs l
                     ON l.template_block_id = b.id AND l.log_date = ?
              WHERE b.template_id = ? AND b.day_of_week = ?
-             ORDER BY b.order_index ASC'
+             ORDER BY b.time_start ASC, b.order_index ASC, b.id ASC'
         );
         $stmt->execute([$date, $templateId, $dayOfWeek]);
         $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
@@ -115,7 +115,7 @@ class TemplateController
             'SELECT id AS block_id, day_of_week, name, description, time_start, time_end, order_index
              FROM m_w_template_blocks
              WHERE template_id = ?
-             ORDER BY day_of_week ASC, order_index ASC'
+             ORDER BY day_of_week ASC, time_start ASC, order_index ASC, id ASC'
         );
         $stmt->execute([$templateId]);
         $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
@@ -406,7 +406,7 @@ class TemplateController
             'SELECT name, description, time_start, time_end
              FROM m_w_template_blocks
              WHERE template_id = ? AND day_of_week = ?
-             ORDER BY order_index ASC, id ASC'
+             ORDER BY time_start ASC, order_index ASC, id ASC'
         );
         $stmt->execute([$templateId, $from]);
         $source = $stmt->fetchAll(\PDO::FETCH_ASSOC);
@@ -716,7 +716,7 @@ class TemplateController
         $stmt = $db->prepare(
             'SELECT id FROM m_w_template_blocks
              WHERE template_id = ? AND day_of_week = ?
-             ORDER BY order_index ASC'
+             ORDER BY time_start ASC, order_index ASC, id ASC'
         );
         $stmt->execute([$templateId, $dayOfWeek]);
         $blockIds = $stmt->fetchAll(\PDO::FETCH_COLUMN);

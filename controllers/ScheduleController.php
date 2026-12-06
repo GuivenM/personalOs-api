@@ -40,7 +40,7 @@ class ScheduleController
             'SELECT id, name, description, time_start, time_end, order_index
              FROM m_w_daily_blocks
              WHERE user_id = ?
-             ORDER BY order_index ASC'
+             ORDER BY time_start ASC, order_index ASC, id ASC'
         );
         $stmt->execute([$user['id']]);
         $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
