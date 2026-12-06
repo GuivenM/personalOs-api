@@ -55,7 +55,7 @@ class BlockController
              LEFT JOIN m_w_block_logs l
                     ON l.block_id = b.id AND l.log_date = ?
              WHERE b.user_id = ?
-             ORDER BY b.order_index ASC'
+             ORDER BY b.time_start ASC'
         );
         $stmt->execute([$date, $user['id']]);
         $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
@@ -78,7 +78,7 @@ class BlockController
         $db   = Database::get();
 
         // Charger les blocs de l'user
-        $stmt = $db->prepare('SELECT id FROM m_w_daily_blocks WHERE user_id = ? ORDER BY order_index ASC');
+        $stmt = $db->prepare('SELECT id FROM m_w_daily_blocks WHERE user_id = ? ORDER BY time_start ASC');
         $stmt->execute([$user['id']]);
         $blocks = $stmt->fetchAll(\PDO::FETCH_COLUMN);
 
