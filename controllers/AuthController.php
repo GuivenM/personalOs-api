@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace Controllers;
 
 use Config\Database;
+use Helpers\AccountDeletion;
 use Helpers\JWT;
+use Helpers\Mailer;
 use Helpers\Modules;
 use Helpers\Response;
 use Helpers\Templates;
@@ -25,6 +27,10 @@ class AuthController
             $method === 'GET'  && $action === 'config'   => $this->config(),
             $method === 'POST' && $action === 'timezone' => $this->timezone($body),
             $method === 'POST' && $action === 'modules'  => $this->modules($body),
+            $method === 'POST' && $action === 'forgot'   => $this->forgot($body),
+            $method === 'POST' && $action === 'reset'    => $this->reset($body),
+            $method === 'POST' && $action === 'delete'   => $this->deleteAccount($body),
+            $method === 'POST' && $action === 'restore'  => $this->restoreAccount(),
             default => Response::error('Action auth inconnue.', 404),
         };
     }
@@ -47,7 +53,11 @@ class AuthController
             Response::error('Trop de tentatives. Réessaie dans quelques minutes.', 429);
         }
 
-        $db   = Database::get();
+        $db = Database::get();
+
+        // Safety net if the daily cron isn't set up: accounts past their grace period go now.
+        try { AccountDeletion::purgeDue($db); } catch (\Throwable) {}
+
         $stmt = $db->prepare('SELECT id, username, password_hash FROM m_w_users WHERE username = ? LIMIT 1');
         $stmt->execute([$username]);
         $user = $stmt->fetch(\PDO::FETCH_ASSOC);
@@ -233,6 +243,7 @@ class AuthController
             'created_at'  => $user['created_at'],
             'vision_text' => $settings['vision_text'] ?? null,
             'modules'     => Modules::load($db, (int)$user['id']),
+            'deletion_scheduled_at' => AccountDeletion::scheduledAt($db, (int)$user['id']),
         ]);
     }
 
@@ -253,6 +264,184 @@ class AuthController
         Response::json(['modules' => $modules]);
     }
 
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/forgot  { email, language? }
+    // Emails a 6-digit code (15 min). Always answers the same message, whether
+    // or not the address has an account, so it can't be used to find accounts.
+    // ------------------------------------------------------------------ //
+    private function forgot(array $b): void
+    {
+        $email = strtolower(trim((string)($b['email'] ?? '')));
+        if ($email === '' || strlen($email) > 190 || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            Response::error('Email : adresse invalide.', 422);
+        }
+
+        $ipKey   = 'forgot:' . Throttle::ip();
+        $mailKey = 'forgot-mail:' . $email;
+        if (Throttle::blocked($ipKey, 10, 3600) || Throttle::blocked($mailKey, 3, 3600)) {
+            Response::error('Trop de tentatives. Réessaie dans quelques minutes.', 429);
+        }
+        Throttle::record($ipKey, 3600);
+        Throttle::record($mailKey, 3600);
+
+        $db   = Database::get();
+        $stmt = $db->prepare('SELECT id, username FROM m_w_users WHERE email = ? LIMIT 1');
+        $stmt->execute([$email]);
+        $user = $stmt->fetch(\PDO::FETCH_ASSOC);
+
+        if ($user) {
+            $code = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+
+            $db->prepare('DELETE FROM m_w_password_resets WHERE user_id = ?')->execute([$user['id']]);
+            $db->prepare(
+                'INSERT INTO m_w_password_resets (user_id, code_hash, expires_at)
+                 VALUES (?, ?, DATE_ADD(NOW(), INTERVAL 15 MINUTE))'
+            )->execute([$user['id'], $this->resetHash($code)]);
+
+            $language = strtolower((string)($b['language'] ?? substr($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '', 0, 2)));
+            if ($language === 'fr') {
+                $subject = 'Personal OS : ton code de réinitialisation';
+                $text    = "Bonjour {$user['username']},\n\nTon code pour réinitialiser ton mot de passe : $code\n\n"
+                         . "Il est valable 15 minutes. Si tu n'as rien demandé, ignore ce message : ton mot de passe ne change pas.\n";
+            } else {
+                $subject = 'Personal OS: your password reset code';
+                $text    = "Hi {$user['username']},\n\nYour password reset code: $code\n\n"
+                         . "It is valid for 15 minutes. If you did not ask for this, ignore this email: your password stays the same.\n";
+            }
+            Mailer::send($email, $subject, $text);
+        }
+
+        Response::json(['message' => 'Si un compte existe pour cet email, un code vient d\'être envoyé.']);
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/reset  { email, code, password }
+    // ------------------------------------------------------------------ //
+    private function reset(array $b): void
+    {
+        $email    = strtolower(trim((string)($b['email'] ?? '')));
+        $code     = trim((string)($b['code'] ?? ''));
+        $password = (string)($b['password'] ?? '');
+
+        if ($email === '' || !preg_match('/^\d{6}$/', $code)) {
+            Response::error('Code invalide ou expiré.', 422);
+        }
+        if (strlen($password) < 8 || strlen($password) > 200) {
+            Response::error('Mot de passe : 8 caractères minimum.', 422);
+        }
+
+        $throttleKey = 'reset:' . Throttle::ip() . ':' . $email;
+        if (Throttle::blocked($throttleKey, 10, 900)) {
+            Response::error('Trop de tentatives. Réessaie dans quelques minutes.', 429);
+        }
+
+        $db   = Database::get();
+        $stmt = $db->prepare(
+            'SELECT r.id, r.user_id, r.code_hash, r.attempts
+             FROM m_w_password_resets r
+             JOIN m_w_users u ON u.id = r.user_id
+             WHERE u.email = ? AND r.expires_at > NOW()
+             ORDER BY r.id DESC LIMIT 1'
+        );
+        $stmt->execute([$email]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+
+        if (!$row || (int)$row['attempts'] >= 5) {
+            if ($row) $db->prepare('DELETE FROM m_w_password_resets WHERE id = ?')->execute([$row['id']]);
+            Throttle::record($throttleKey, 900);
+            Response::error('Code invalide ou expiré.', 422);
+        }
+
+        if (!hash_equals((string)$row['code_hash'], $this->resetHash($code))) {
+            $db->prepare('UPDATE m_w_password_resets SET attempts = attempts + 1 WHERE id = ?')->execute([$row['id']]);
+            Throttle::record($throttleKey, 900);
+            Response::error('Code invalide ou expiré.', 422);
+        }
+
+        $db->beginTransaction();
+        try {
+            $db->prepare('UPDATE m_w_users SET password_hash = ? WHERE id = ?')
+               ->execute([password_hash($password, PASSWORD_DEFAULT), $row['user_id']]);
+            $db->prepare('DELETE FROM m_w_password_resets WHERE user_id = ?')->execute([$row['user_id']]);
+            $db->commit();
+        } catch (\Throwable $e) {
+            $db->rollBack();
+            throw $e;
+        }
+        Throttle::clear($throttleKey);
+
+        Response::json(['message' => 'Mot de passe mis à jour.']);
+    }
+
+    private function resetHash(string $code): string
+    {
+        return hash_hmac('sha256', $code, (string)CFG['jwt']['secret']);
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/delete  { password, language? }
+    // Schedules the deletion after a grace period (DELETION_GRACE_DAYS, 14 by
+    // default); the account is really removed by cron/purge_deleted_accounts.php.
+    // 403 (not 401) on a wrong password so the app doesn't think the session expired.
+    // ------------------------------------------------------------------ //
+    private function deleteAccount(array $b): void
+    {
+        $user     = Auth::check();
+        $password = (string)($b['password'] ?? '');
+        if ($password === '') Response::error('Mot de passe requis.', 422);
+
+        $throttleKey = 'delete:' . $user['id'];
+        if (Throttle::blocked($throttleKey, 5, 900)) {
+            Response::error('Trop de tentatives. Réessaie dans quelques minutes.', 429);
+        }
+
+        $db   = Database::get();
+        $stmt = $db->prepare('SELECT password_hash, email FROM m_w_users WHERE id = ? LIMIT 1');
+        $stmt->execute([$user['id']]);
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC) ?: [];
+
+        if (empty($row['password_hash']) || !password_verify($password, (string)$row['password_hash'])) {
+            Throttle::record($throttleKey, 900);
+            Response::error('Mot de passe incorrect.', 403);
+        }
+        Throttle::clear($throttleKey);
+
+        $grace       = (int)CFG['app']['deletion_grace_days'];
+        $alreadyDone = AccountDeletion::scheduledAt($db, (int)$user['id']) !== null;
+        $scheduledAt = AccountDeletion::schedule($db, (int)$user['id'], $grace);
+
+        if (!$alreadyDone && !empty($row['email'])) {
+            $day      = substr($scheduledAt, 0, 10);
+            $language = strtolower((string)($b['language'] ?? substr($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? '', 0, 2)));
+            if ($language === 'fr') {
+                $subject = 'Personal OS : suppression de ton compte programmée';
+                $text    = "Bonjour {$user['username']},\n\nTon compte sera supprimé définitivement le $day, avec toutes tes données.\n\n"
+                         . "Tu as changé d'avis ? Reconnecte-toi avant cette date et touche « Garder mon compte ».\n";
+            } else {
+                $subject = 'Personal OS: your account deletion is scheduled';
+                $text    = "Hi {$user['username']},\n\nYour account will be permanently deleted on $day, with all your data.\n\n"
+                         . "Changed your mind? Log in again before then and tap \"Keep my account\".\n";
+            }
+            Mailer::send((string)$row['email'], $subject, $text);
+        }
+
+        Response::json([
+            'message'      => 'Suppression programmée.',
+            'scheduled_at' => $scheduledAt,
+            'grace_days'   => $grace,
+        ]);
+    }
+
+    // ------------------------------------------------------------------ //
+    // POST /api/auth/restore — cancels a scheduled deletion
+    // ------------------------------------------------------------------ //
+    private function restoreAccount(): void
+    {
+        $user = Auth::check();
+        AccountDeletion::cancel(Database::get(), (int)$user['id']);
+        Response::json(['message' => 'Suppression annulée.']);
+    }
+
     /** The `user` object returned by login, register, refresh. */
     private function userPayload(\PDO $db, int $id, string $username): array
     {
@@ -260,6 +449,7 @@ class AuthController
             'id'       => $id,
             'username' => $username,
             'modules'  => Modules::load($db, $id), // null = everything
+            'deletion_scheduled_at' => AccountDeletion::scheduledAt($db, $id),
         ];
     }
 }

@@ -14,7 +14,7 @@ use Middleware\Auth;
  * GET    /api/schedule/week             → les 7 jours du template actif
  * GET    /api/schedule/history          → historique 30 jours
  * PUT    /api/schedule/{id}             → modifier un bloc du template
- * POST   /api/schedule/reorder          → réordonner les blocs d'un jour
+ * POST   /api/schedule/reorder          → réordonner les blocs d'un jour (les heures suivent)
  * POST   /api/schedule                  → créer un bloc (day_of_week, name, description, time_start, time_end)
  * DELETE /api/schedule/{id}             → supprimer un bloc (et ses logs)
  * POST   /api/schedule/copy-day         → copier un jour vers d'autres
@@ -286,17 +286,66 @@ class TemplateController
     {
         $order = $body['order'] ?? [];
         if (!is_array($order) || !$order) Response::error('Tableau order requis.', 422);
+        $ids = array_values(array_unique(array_map('intval', $order)));
 
         $db   = Database::get();
+        $in   = implode(',', array_fill(0, count($ids), '?'));
         $stmt = $db->prepare(
-            'UPDATE m_w_template_blocks b
+            "SELECT b.id, b.day_of_week, b.time_start, b.time_end
+             FROM m_w_template_blocks b
              JOIN m_w_week_templates t ON t.id = b.template_id
-             SET b.order_index = ?
-             WHERE b.id = ? AND t.user_id = ?'
+             WHERE t.user_id = ? AND b.id IN ($in)"
         );
+        $stmt->execute(array_merge([$user['id']], $ids));
 
-        foreach ($order as $index => $blockId) {
-            $stmt->execute([$index + 1, (int)$blockId, $user['id']]);
+        $rows = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $rows[(int)$r['id']] = $r;
+        }
+        if (count($rows) !== count($ids)) Response::error('Bloc introuvable.', 404);
+        if (count(array_unique(array_column($rows, 'day_of_week'))) > 1) {
+            Response::error('Les blocs doivent appartenir au même jour.', 422);
+        }
+
+        $toMin = static function (string $t): int {
+            $p = explode(':', $t);
+            return ((int)$p[0]) * 60 + (int)($p[1] ?? 0);
+        };
+        $fmt = static fn(int $m): string => sprintf('%02d:%02d:00', intdiv($m, 60), $m % 60);
+
+        // Old layout: blocks sorted by start time.
+        $old = array_values($rows);
+        usort($old, static fn($a, $b) =>
+            [$toMin($a['time_start']), $a['id']] <=> [$toMin($b['time_start']), $b['id']]);
+
+        // The day keeps its first start time and the gap after each position;
+        // each block keeps its own duration.
+        $gaps = [];
+        for ($i = 0; $i < count($old) - 1; $i++) {
+            $gaps[$i] = max(0, $toMin($old[$i + 1]['time_start']) - $toMin($old[$i]['time_end']));
+        }
+
+        $cursor = $toMin($old[0]['time_start']);
+        $plan   = [];
+        foreach ($ids as $i => $id) {
+            $duration = $toMin($rows[$id]['time_end']) - $toMin($rows[$id]['time_start']);
+            $start    = $cursor;
+            $end      = $start + $duration;
+            if ($end > 24 * 60 - 1) Response::error('Ce changement ferait dépasser minuit.', 422);
+            $plan[] = [$fmt($start), $fmt($end), $i + 1, $id];
+            $cursor = $end + ($gaps[$i] ?? 0);
+        }
+
+        $upd = $db->prepare(
+            'UPDATE m_w_template_blocks SET time_start = ?, time_end = ?, order_index = ? WHERE id = ?'
+        );
+        $db->beginTransaction();
+        try {
+            foreach ($plan as $p) $upd->execute($p);
+            $db->commit();
+        } catch (\Throwable $e) {
+            $db->rollBack();
+            throw $e;
         }
 
         $this->week($user);

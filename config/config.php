@@ -27,8 +27,16 @@ return [
         //   invite → first account is free, then only a logged-in user can create one (default)
         //   closed → nobody once the first account exists
         'registration' => getenv('REGISTRATION') ?: 'invite',
+        // Days between "delete my account" and the real deletion (the user can cancel meanwhile).
+        'deletion_grace_days' => max(0, (int)(getenv('DELETION_GRACE_DAYS') !== false && getenv('DELETION_GRACE_DAYS') !== '' ? getenv('DELETION_GRACE_DAYS') : 14)),
         // Fallback timezone for users who haven't sent theirs yet.
         'timezone'     => getenv('APP_TIMEZONE') ?: 'Africa/Porto-Novo',
+    ],
+    // Sender of emails sent with PHP mail() (forgot password). On shared hosting the
+    // address must exist on your domain (e.g. no-reply@avd-cg.org).
+    'mail' => [
+        'from' => getenv('MAIL_FROM') ?: 'no-reply@' . (parse_url(getenv('APP_URL') ?: 'http://localhost', PHP_URL_HOST) ?: 'localhost'),
+        'name' => getenv('MAIL_FROM_NAME') ?: 'Personal OS',
     ],
     'upload' => [
         'path'     => getenv('UPLOAD_PATH') ?: ROOT . '/uploads',
