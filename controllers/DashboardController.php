@@ -140,10 +140,11 @@ class DashboardController
         ];
         $health = array_map(fn($v) => (bool)$v, $health);
 
-        // ── 8. Citation de l'heure ────────────────────────────────────────
-        // Une seule citation par heure (perso les heures impaires, en ligne les paires),
-        // identique à chaque ouverture de l'app pendant cette heure.
-        $quote = HourlyQuote::get($db, $uid, $today, $nowH);
+        // ── 8. Citation du moment ─────────────────────────────────────────
+        // Une seule citation par tranche de 10 minutes (perso / en ligne en alternance),
+        // identique à chaque ouverture de l'app pendant cette tranche. Si une citation
+        // perso remplace une citation en ligne indisponible, actualiser retente la ligne.
+        $quote = HourlyQuote::get($db, $uid);
         if ($quote) {
             $quote['key']   = QuoteLikes::key($quote['text']);
             $quote['liked'] = QuoteLikes::isLiked($db, $uid, $quote['key']);

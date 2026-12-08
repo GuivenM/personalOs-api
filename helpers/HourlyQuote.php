@@ -4,36 +4,60 @@ declare(strict_types=1);
 namespace Helpers;
 
 /**
- * The dashboard quote: ONE quote per hour, the same every time the app asks
- * during that hour. Odd hours show one of the user's own book quotes, even
- * hours an online quote (the other kind is the fallback when one is missing).
+ * The dashboard quote: ONE quote per 10-minute slot, the same every time the
+ * app asks during that slot. Slots alternate: personal (one of the user's own
+ * book quotes) on odd slots, online on even slots. Slots come from the UTC
+ * clock, so the online quote is the same for every user at the same moment.
  *
- *  - Personal quote: picked from a seed (user + day + hour), no state to store.
- *  - Online quote: fetched once per hour and kept in a small file in the temp
- *    directory (shared by all users in the same hour, which also keeps us far
- *    below the free API's rate limit). A failed fetch is remembered for the
- *    hour too, so the quote never flips halfway through it.
+ *  - Personal quote: picked from a seed (user + slot), no state to store.
+ *  - Online quote: fetched once per slot and kept in a small file in the temp
+ *    directory (shared by all users, which also keeps us far below the free
+ *    APIs' rate limits). Two providers are tried before giving up.
+ *
+ * A personal quote can also show up in an online slot, as a fallback when the
+ * online fetch failed. That failure is only remembered for a few seconds, so
+ * refreshing the app tries to draw an online quote again instead of staying
+ * stuck on the fallback for the whole slot.
  */
 final class HourlyQuote
 {
-    /** @return array{text: string, source: string}|null */
-    public static function get(\PDO $db, int $uid, string $today, int $hour): ?array
+    public const SLOT_SECONDS = 600;
+
+    /** Seconds before a failed online fetch is tried again. */
+    public const RETRY_AFTER = 10;
+
+    /** Slot number (10-minute window) of a Unix time; defaults to now. */
+    public static function slot(?int $now = null): int
     {
-        if ($hour % 2 === 1) {
-            return self::personal($db, $uid, $today, $hour) ?? self::online($today, $hour);
-        }
-        return self::online($today, $hour) ?? self::personal($db, $uid, $today, $hour);
+        return intdiv($now ?? time(), self::SLOT_SECONDS);
     }
 
-    /** Deterministic position of this hour's quote among $count quotes. */
-    public static function index(int $count, int $uid, string $today, int $hour): int
+    /** Odd slots show a personal quote, even slots an online one. */
+    public static function isPersonalSlot(int $slot): bool
+    {
+        return $slot % 2 === 1;
+    }
+
+    /** @return array{text: string, source: string}|null */
+    public static function get(\PDO $db, int $uid, ?int $now = null): ?array
+    {
+        $slot = self::slot($now);
+        if (self::isPersonalSlot($slot)) {
+            return self::personal($db, $uid, $slot) ?? self::online($slot, null, null, $now);
+        }
+        // Online slot: the personal quote is only a fallback when no online one is available.
+        return self::online($slot, null, null, $now) ?? self::personal($db, $uid, $slot);
+    }
+
+    /** Deterministic position of this slot's quote among $count quotes. */
+    public static function index(int $count, int $uid, int $slot): int
     {
         if ($count < 1) return 0;
-        return crc32("$uid|$today|$hour") % $count;
+        return crc32("$uid|$slot") % $count;
     }
 
     /** @return array{text: string, source: string}|null */
-    public static function personal(\PDO $db, int $uid, string $today, int $hour): ?array
+    public static function personal(\PDO $db, int $uid, int $slot): ?array
     {
         $stmt = $db->prepare(
             'SELECT COUNT(*) FROM m_w_book_quotes q
@@ -44,7 +68,7 @@ final class HourlyQuote
         $count = (int)$stmt->fetchColumn();
         if ($count === 0) return null;
 
-        $offset = self::index($count, $uid, $today, $hour); // int: safe to inline
+        $offset = self::index($count, $uid, $slot); // int: safe to inline
         $stmt = $db->prepare(
             'SELECT q.content AS text, b.title AS source
              FROM m_w_book_quotes q
@@ -60,36 +84,49 @@ final class HourlyQuote
 
     /**
      * @param callable|null $fetch  returns ['text' =>, 'source' =>] or null (tests inject one)
+     * @param int|null      $now    Unix time (tests inject one); defaults to now
      * @return array{text: string, source: string}|null
      */
-    public static function online(string $today, int $hour, ?callable $fetch = null, ?string $dir = null): ?array
+    public static function online(int $slot, ?callable $fetch = null, ?string $dir = null, ?int $now = null): ?array
     {
-        $dir  ??= sys_get_temp_dir();
-        $file   = $dir . '/pos_quote_' . str_replace('-', '', $today) . sprintf('%02d', $hour);
+        $dir ??= sys_get_temp_dir();
+        $now ??= time();
+        $file  = $dir . '/pos_quote_' . $slot;
 
         $raw = @file_get_contents($file);
         if ($raw !== false) {
             $cached = json_decode($raw, true);
             if (is_array($cached)) {
-                $text = (string)($cached['text'] ?? '');
-                return $text === '' ? null : ['text' => $text, 'source' => (string)($cached['source'] ?? '')];
+                if (!empty($cached['failed'])) {
+                    // A recent failure is not retried right away (rate limits), an older one is.
+                    if ($now - (int)($cached['at'] ?? 0) < self::RETRY_AFTER) return null;
+                } else {
+                    $text = (string)($cached['text'] ?? '');
+                    if ($text !== '') return ['text' => $text, 'source' => (string)($cached['source'] ?? '')];
+                }
             }
         }
 
         $quote = ($fetch ?? [self::class, 'fetchOnline'])();
-        @file_put_contents($file, json_encode($quote ?? ['failed' => true], JSON_UNESCAPED_UNICODE), LOCK_EX);
+        @file_put_contents(
+            $file,
+            json_encode($quote ?? ['failed' => true, 'at' => $now], JSON_UNESCAPED_UNICODE),
+            LOCK_EX
+        );
         self::cleanup($dir, $file);
         return $quote;
     }
 
-    /** @return array{text: string, source: string}|null */
+    /** Tries each online provider in turn. @return array{text: string, source: string}|null */
     public static function fetchOnline(): ?array
     {
-        $ctx = stream_context_create(['http' => ['timeout' => 3]]);
-        $raw = @file_get_contents('https://zenquotes.io/api/random', false, $ctx);
-        if (!$raw) return null;
+        return self::fromZenQuotes() ?? self::fromDummyJson();
+    }
 
-        $data = json_decode($raw, true);
+    /** @return array{text: string, source: string}|null */
+    private static function fromZenQuotes(): ?array
+    {
+        $data = self::getJson('https://zenquotes.io/api/random');
         $text = trim((string)($data[0]['q'] ?? ''));
         $by   = trim((string)($data[0]['a'] ?? ''));
         // When rate-limited, the service answers with a fake "quote" signed zenquotes.io.
@@ -98,7 +135,26 @@ final class HourlyQuote
         return ['text' => $text, 'source' => $by];
     }
 
-    /** Drops hourly files older than two hours. */
+    /** @return array{text: string, source: string}|null */
+    private static function fromDummyJson(): ?array
+    {
+        $data = self::getJson('https://dummyjson.com/quotes/random');
+        $text = trim((string)($data['quote'] ?? ''));
+        if ($text === '') return null;
+
+        return ['text' => $text, 'source' => trim((string)($data['author'] ?? ''))];
+    }
+
+    private static function getJson(string $url): ?array
+    {
+        $ctx = stream_context_create(['http' => ['timeout' => 2]]);
+        $raw = @file_get_contents($url, false, $ctx);
+        if (!$raw) return null;
+        $data = json_decode($raw, true);
+        return is_array($data) ? $data : null;
+    }
+
+    /** Drops slot files older than two hours. */
     private static function cleanup(string $dir, string $keep): void
     {
         foreach (glob($dir . '/pos_quote_*') ?: [] as $f) {
