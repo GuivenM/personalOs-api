@@ -22,8 +22,11 @@ use Middleware\Auth;
  *                                         { rows: [[..]], mode: append|replace, dry_run: bool }
  *                                         { from_day, to_days: [..], mode: append|replace }
  *
- * POST   /api/blocks                    → initialiser les logs du jour
+ * POST   /api/blocks                    → initialiser les logs du jour (body.date, par défaut aujourd'hui)
  * PUT    /api/blocks/{id}               → mettre à jour le statut d'un log
+ *
+ * Les dates (?date= et body.date) vont de 31 jours en arrière à demain : on peut cocher
+ * après coup les blocs d'un jour oublié.
  */
 class TemplateController
 {
@@ -57,7 +60,7 @@ class TemplateController
 
     private function today(array $user): void
     {
-        $date      = $_GET['date'] ?? date('Y-m-d');
+        $date      = $this->logDate($_GET['date'] ?? null);
         $dayOfWeek = $this->getDayOfWeek($date); // 0=Lundi, 6=Dimanche
         $db        = Database::get();
 
@@ -89,7 +92,9 @@ class TemplateController
         $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
 
         foreach ($blocks as &$b) {
-            $b['is_current'] = $nowTime >= $b['time_start'] && $nowTime < $b['time_end'];
+            // Only today has a block "in progress".
+            $b['is_current'] = $date === date('Y-m-d')
+                && $nowTime >= $b['time_start'] && $nowTime < $b['time_end'];
         }
         unset($b);
 
@@ -755,7 +760,7 @@ class TemplateController
 
     private function initDay(array $user, array $body): void
     {
-        $date      = $body['date'] ?? date('Y-m-d');
+        $date      = $this->logDate($body['date'] ?? null);
         $dayOfWeek = $this->getDayOfWeek($date);
         $db        = Database::get();
 
@@ -817,7 +822,12 @@ class TemplateController
              WHERE l.id = ? LIMIT 1'
         );
         $stmt->execute([$logId]);
-        Response::json($stmt->fetch(\PDO::FETCH_ASSOC));
+        $row = $stmt->fetch(\PDO::FETCH_ASSOC);
+
+        // A day of a finished month may have just been caught up: its saved recap is stale.
+        if ($row) \Helpers\RecapCache::forget($db, (int)$user['id'], substr((string)$row['log_date'], 0, 7));
+
+        Response::json($row);
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────────
@@ -858,6 +868,24 @@ class TemplateController
         if (!is_string($v)) return null;
         if (!preg_match('/^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$/', trim($v), $m)) return null;
         return sprintf('%s:%s:%s', $m[1], $m[2], $m[3] ?? '00');
+    }
+
+    /**
+     * A valid YYYY-MM-DD between 31 days ago and tomorrow (slack for time zones);
+     * today when nothing is given. Lets the app check blocks of a forgotten day.
+     */
+    private function logDate(mixed $raw): string
+    {
+        if ($raw === null || $raw === '') return date('Y-m-d');
+
+        $parsed = is_string($raw) ? \DateTime::createFromFormat('!Y-m-d', $raw) : false;
+        if (!$parsed || $parsed->format('Y-m-d') !== $raw) {
+            Response::error('Date invalide.', 422);
+        }
+        if ($raw > date('Y-m-d', strtotime('+1 day')) || $raw < date('Y-m-d', strtotime('-31 days'))) {
+            Response::error('Date hors période (31 jours maximum).', 422);
+        }
+        return $raw;
     }
 
     private function getDayOfWeek(string $date): int

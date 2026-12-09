@@ -30,4 +30,14 @@ final class RecapCache
             // Not fatal: the recap just won't be cached.
         }
     }
+
+    /** A day of that month was changed after the fact: its saved recap is out of date. */
+    public static function forget(\PDO $db, int $userId, string $month): void
+    {
+        try {
+            $db->prepare('DELETE FROM m_w_recaps WHERE user_id = ? AND month = ?')->execute([$userId, $month]);
+        } catch (\Throwable) {
+            // table not migrated yet: nothing cached
+        }
+    }
 }
