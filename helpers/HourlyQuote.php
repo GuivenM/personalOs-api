@@ -56,7 +56,10 @@ final class HourlyQuote
         return crc32("$uid|$slot") % $count;
     }
 
-    /** @return array{text: string, source: string}|null */
+    /**
+     * One of the user's own quotes: their book quotes first, then the ones they typed in.
+     * @return array{text: string, source: string}|null
+     */
     public static function personal(\PDO $db, int $uid, int $slot): ?array
     {
         $stmt = $db->prepare(
@@ -65,10 +68,22 @@ final class HourlyQuote
              WHERE q.user_id = ?'
         );
         $stmt->execute([$uid]);
-        $count = (int)$stmt->fetchColumn();
-        if ($count === 0) return null;
+        $books = (int)$stmt->fetchColumn();
 
-        $offset = self::index($count, $uid, $slot); // int: safe to inline
+        try {
+            $own = CustomQuotes::count($db, $uid);
+        } catch (\PDOException) {
+            $own = 0; // m_w_custom_quotes not migrated yet
+        }
+
+        $total = $books + $own;
+        if ($total === 0) return null;
+
+        $offset = self::index($total, $uid, $slot); // int: safe to inline
+        if ($offset >= $books) {
+            return CustomQuotes::at($db, $uid, $offset - $books);
+        }
+
         $stmt = $db->prepare(
             'SELECT q.content AS text, b.title AS source
              FROM m_w_book_quotes q
