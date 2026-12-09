@@ -45,4 +45,31 @@ final class Templates
 
         return $templateId;
     }
+
+    /**
+     * The user's inactive "Archive" template: where blocks go when a schedule is replaced, so
+     * their completion history (which hangs on them) is kept. It is never the active template,
+     * so it never shows in the schedule; history queries (streak, stats, recap) still count it.
+     */
+    public static function ensureArchive(\PDO $db, int $userId): int
+    {
+        $columns = array_column($db->query('SHOW COLUMNS FROM m_w_week_templates')->fetchAll(\PDO::FETCH_ASSOC), 'Field');
+        $hasName = in_array('name', $columns, true);
+
+        $sql = 'SELECT id FROM m_w_week_templates WHERE user_id = ? AND active = 0'
+             . ($hasName ? " AND name = 'Archive'" : '') . ' ORDER BY id LIMIT 1';
+        $stmt = $db->prepare($sql);
+        $stmt->execute([$userId]);
+        $existing = $stmt->fetchColumn();
+        if ($existing) return (int)$existing;
+
+        $values = ['user_id' => $userId, 'active' => 0];
+        if ($hasName) $values['name'] = 'Archive';
+
+        $db->prepare(
+            'INSERT INTO m_w_week_templates (' . implode(', ', array_keys($values)) . ')
+             VALUES (' . implode(', ', array_fill(0, count($values), '?')) . ')'
+        )->execute(array_values($values));
+        return (int)$db->lastInsertId();
+    }
 }

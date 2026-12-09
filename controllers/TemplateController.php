@@ -21,6 +21,7 @@ use Middleware\Auth;
  * POST   /api/schedule/import           → importer un planning (lignes de tableur)
  *                                         { rows: [[..]], mode: append|replace, dry_run: bool }
  *                                         { from_day, to_days: [..], mode: append|replace }
+ *                                         (mode replace garde l'historique : voir replaceDay)
  *
  * POST   /api/blocks                    → initialiser les logs du jour (body.date, par défaut aujourd'hui)
  * PUT    /api/blocks/{id}               → mettre à jour le statut d'un log
@@ -70,26 +71,53 @@ class TemplateController
         }
 
         $nowTime = date('H:i:s');
+        $blocks  = [];
 
-        $stmt = $db->prepare(
-            'SELECT
-                b.id           AS block_id,
-                b.name,
-                b.description,
-                b.time_start,
-                b.time_end,
-                b.order_index,
-                b.day_of_week,
-                l.id           AS log_id,
-                COALESCE(l.status, "pending") AS status
-             FROM m_w_template_blocks b
-             LEFT JOIN m_w_template_logs l
-                    ON l.template_block_id = b.id AND l.log_date = ?
-             WHERE b.template_id = ? AND b.day_of_week = ?
-             ORDER BY b.time_start ASC, b.order_index ASC, b.id ASC'
-        );
-        $stmt->execute([$date, $templateId, $dayOfWeek]);
-        $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        // A past day that already has logs shows exactly the blocks it had then, even ones that
+        // have since left the schedule (replaced by an import): the history stays what it was.
+        if ($date < date('Y-m-d')) {
+            $stmt = $db->prepare(
+                'SELECT
+                    b.id           AS block_id,
+                    b.name,
+                    b.description,
+                    b.time_start,
+                    b.time_end,
+                    b.order_index,
+                    b.day_of_week,
+                    l.id           AS log_id,
+                    l.status       AS status
+                 FROM m_w_template_logs l
+                 JOIN m_w_template_blocks b ON b.id = l.template_block_id
+                 JOIN m_w_week_templates t  ON t.id = b.template_id
+                 WHERE t.user_id = ? AND l.log_date = ?
+                 ORDER BY b.time_start ASC, b.order_index ASC, b.id ASC'
+            );
+            $stmt->execute([$user['id'], $date]);
+            $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        }
+
+        if (!$blocks) {
+            $stmt = $db->prepare(
+                'SELECT
+                    b.id           AS block_id,
+                    b.name,
+                    b.description,
+                    b.time_start,
+                    b.time_end,
+                    b.order_index,
+                    b.day_of_week,
+                    l.id           AS log_id,
+                    COALESCE(l.status, "pending") AS status
+                 FROM m_w_template_blocks b
+                 LEFT JOIN m_w_template_logs l
+                        ON l.template_block_id = b.id AND l.log_date = ?
+                 WHERE b.template_id = ? AND b.day_of_week = ?
+                 ORDER BY b.time_start ASC, b.order_index ASC, b.id ASC'
+            );
+            $stmt->execute([$date, $templateId, $dayOfWeek]);
+            $blocks = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        }
 
         foreach ($blocks as &$b) {
             // Only today has a block "in progress".
@@ -466,16 +494,13 @@ class TemplateController
         $source = $stmt->fetchAll(\PDO::FETCH_ASSOC);
         if (!$source) Response::error('Le jour source ne contient aucun bloc.', 422);
 
+        $incoming = array_map(static fn(array $b) => [
+            'name' => $b['name'], 'description' => $b['description'],
+            'start' => $b['time_start'], 'end' => $b['time_end'],
+        ], $source);
+
         $db->beginTransaction();
         try {
-            $delLogs = $db->prepare(
-                'DELETE l FROM m_w_template_logs l
-                 JOIN m_w_template_blocks b ON b.id = l.template_block_id
-                 WHERE b.template_id = ? AND b.day_of_week = ?'
-            );
-            $delBlocks = $db->prepare(
-                'DELETE FROM m_w_template_blocks WHERE template_id = ? AND day_of_week = ?'
-            );
             $maxOrder = $db->prepare(
                 'SELECT COALESCE(MAX(order_index), 0) FROM m_w_template_blocks
                  WHERE template_id = ? AND day_of_week = ?'
@@ -488,13 +513,13 @@ class TemplateController
 
             foreach ($targets as $day) {
                 if ($mode === 'replace') {
-                    $delLogs->execute([$templateId, $day]);
-                    $delBlocks->execute([$templateId, $day]);
-                    $order = 0;
-                } else {
-                    $maxOrder->execute([$templateId, $day]);
-                    $order = (int)$maxOrder->fetchColumn();
+                    // Same-name blocks keep their history; the others leave the schedule but keep theirs.
+                    $this->replaceDay($db, $templateId, (int)$user['id'], $day, $incoming);
+                    continue;
                 }
+
+                $maxOrder->execute([$templateId, $day]);
+                $order = (int)$maxOrder->fetchColumn();
 
                 foreach ($source as $b) {
                     $insert->execute([
@@ -543,14 +568,13 @@ class TemplateController
         foreach ($blocks as $b) $byDay[$b['day']][] = $b;
         ksort($byDay);
 
+        // Replace keeps the history: blocks with the same name are updated in place, the other
+        // existing blocks leave the schedule ("blocks_to_delete" counts those) but keep their history.
         $toDelete = 0;
         if ($mode === 'replace') {
-            $count = $db->prepare(
-                'SELECT COUNT(*) FROM m_w_template_blocks WHERE template_id = ? AND day_of_week = ?'
-            );
-            foreach (array_keys($byDay) as $day) {
-                $count->execute([$templateId, $day]);
-                $toDelete += (int)$count->fetchColumn();
+            foreach ($byDay as $day => $dayBlocks) {
+                $plan = $this->matchBlocks($this->activeDayBlocks($db, $templateId, (int)$day), $dayBlocks);
+                $toDelete += count($plan['archive']);
             }
         }
 
@@ -565,14 +589,6 @@ class TemplateController
 
         $db->beginTransaction();
         try {
-            $delLogs = $db->prepare(
-                'DELETE l FROM m_w_template_logs l
-                 JOIN m_w_template_blocks b ON b.id = l.template_block_id
-                 WHERE b.template_id = ? AND b.day_of_week = ?'
-            );
-            $delBlocks = $db->prepare(
-                'DELETE FROM m_w_template_blocks WHERE template_id = ? AND day_of_week = ?'
-            );
             $maxOrder = $db->prepare(
                 'SELECT COALESCE(MAX(order_index), 0) FROM m_w_template_blocks
                  WHERE template_id = ? AND day_of_week = ?'
@@ -585,13 +601,11 @@ class TemplateController
 
             foreach ($byDay as $day => $dayBlocks) {
                 if ($mode === 'replace') {
-                    $delLogs->execute([$templateId, $day]);
-                    $delBlocks->execute([$templateId, $day]);
-                    $order = 0;
-                } else {
-                    $maxOrder->execute([$templateId, $day]);
-                    $order = (int)$maxOrder->fetchColumn();
+                    $this->replaceDay($db, $templateId, (int)$user['id'], (int)$day, $dayBlocks);
+                    continue;
                 }
+                $maxOrder->execute([$templateId, $day]);
+                $order = (int)$maxOrder->fetchColumn();
                 foreach ($dayBlocks as $b) {
                     $insert->execute([
                         $templateId, $user['id'], $day, $b['name'], $b['description'],
@@ -606,6 +620,91 @@ class TemplateController
         }
 
         Response::json($summary);
+    }
+
+    // ── Replace without losing history ────────────────────────────────────────
+    // Completion logs hang on block rows. So "replace" never deletes a block that has a
+    // history: a block whose name is still in the new schedule is updated in place (same
+    // row, same history); the other old blocks are moved to the user's inactive "Archive"
+    // template, which every history query (streak, stats, recap) still reads.
+
+    private ?int $archiveTemplateId = null;
+
+    private function nameKey(string $name): string
+    {
+        return mb_strtolower(trim((string)preg_replace('/\s+/u', ' ', $name)));
+    }
+
+    /** Blocks currently scheduled on a day. */
+    private function activeDayBlocks(\PDO $db, int $templateId, int $day): array
+    {
+        $stmt = $db->prepare(
+            'SELECT id, name FROM m_w_template_blocks
+             WHERE template_id = ? AND day_of_week = ?
+             ORDER BY time_start ASC, order_index ASC, id ASC'
+        );
+        $stmt->execute([$templateId, $day]);
+        return $stmt->fetchAll(\PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * @param  array<int, array{id: mixed, name: mixed}> $existing blocks on the day
+     * @param  array<int, array>                         $incoming new blocks (each with a "name")
+     * @return array{match: array<int, int>, archive: int[]}
+     *         match: incoming index => id of the existing block with the same name (each used once);
+     *         archive: ids of existing blocks that have no counterpart
+     */
+    private function matchBlocks(array $existing, array $incoming): array
+    {
+        $pool = [];
+        foreach ($existing as $row) $pool[$this->nameKey((string)$row['name'])][] = (int)$row['id'];
+
+        $match = [];
+        foreach (array_values($incoming) as $i => $b) {
+            $key = $this->nameKey((string)$b['name']);
+            if (!empty($pool[$key])) $match[$i] = array_shift($pool[$key]);
+        }
+
+        $archive = [];
+        foreach ($pool as $ids) foreach ($ids as $id) $archive[] = $id;
+        return ['match' => $match, 'archive' => $archive];
+    }
+
+    /**
+     * Replaces a day's blocks by $incoming (each: name, description, start, end) and keeps the
+     * history. Call inside a transaction.
+     */
+    private function replaceDay(\PDO $db, int $templateId, int $userId, int $day, array $incoming): void
+    {
+        $plan = $this->matchBlocks($this->activeDayBlocks($db, $templateId, $day), $incoming);
+
+        $update = $db->prepare(
+            'UPDATE m_w_template_blocks
+             SET name = ?, description = ?, time_start = ?, time_end = ?, order_index = ?
+             WHERE id = ?'
+        );
+        $insert = $db->prepare(
+            'INSERT INTO m_w_template_blocks
+                (template_id, user_id, day_of_week, name, description, time_start, time_end, order_index)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+        );
+
+        // Old blocks leave first, so the new order_index values never clash with them.
+        if ($plan['archive']) {
+            $archiveId = $this->archiveTemplateId ??= \Helpers\Templates::ensureArchive($db, $userId);
+            $in = implode(',', array_fill(0, count($plan['archive']), '?'));
+            $db->prepare("UPDATE m_w_template_blocks SET template_id = ? WHERE id IN ($in)")
+               ->execute(array_merge([$archiveId], $plan['archive']));
+        }
+
+        foreach (array_values($incoming) as $i => $b) {
+            $order = $i + 1;
+            if (isset($plan['match'][$i])) {
+                $update->execute([$b['name'], $b['description'], $b['start'], $b['end'], $order, $plan['match'][$i]]);
+            } else {
+                $insert->execute([$templateId, $userId, $day, $b['name'], $b['description'], $b['start'], $b['end'], $order]);
+            }
+        }
     }
 
     /**
